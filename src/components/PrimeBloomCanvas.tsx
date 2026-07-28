@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useRef } from "react";
-import { AudioEngine } from "../audio/AudioEngine";
 import { generatePrimeSpiralPoints } from "../math/primeSpiral";
+import { PrimeMusicConductor } from "../music/PrimeMusicConductor";
+import { formDurationMs } from "../music/transport";
 import { PrimeBloomSettings, SpiralPoint } from "../types";
 
 interface PrimeBloomCanvasProps {
   settings: PrimeBloomSettings;
-  audioEngine: AudioEngine;
+  musicConductor: PrimeMusicConductor;
   resetToken: number;
   onCurrentNumberChange: (value: number) => void;
 }
+
+const BLOOM_REGION_SPAN = 720;
 
 interface DrawMetrics {
   width: number;
@@ -178,7 +181,7 @@ function angularDistance(a: number, b: number): number {
 
 export function PrimeBloomCanvas({
   settings,
-  audioEngine,
+  musicConductor,
   resetToken,
   onCurrentNumberChange,
 }: PrimeBloomCanvasProps) {
@@ -190,8 +193,14 @@ export function PrimeBloomCanvas({
   const lastSweepAngleRef = useRef(0);
   const settingsRef = useRef(settings);
   const completionTimeRef = useRef<number | null>(null);
-  const lastCompletionToneRef = useRef(0);
   const lastSweepReadRef = useRef(0);
+  const sweepAngleRef = useRef(0);
+  const sweepIntroducedRef = useRef(false);
+  const advanceRemainderRef = useRef(0);
+  const bloomRegionStartRef = useRef(1);
+  const bloomMusicRegionRef = useRef<SpiralPoint[]>([]);
+  const sweepMusicRegionRef = useRef<SpiralPoint[]>([]);
+  const codaPhraseCycleRef = useRef(-1);
 
   const points = useMemo(() => generatePrimeSpiralPoints(settings.maxN), [settings.maxN]);
   const primes = useMemo(() => points.filter((point) => point.isPrime), [points]);
@@ -205,15 +214,32 @@ export function PrimeBloomCanvas({
   }, [settings]);
 
   useEffect(() => {
+    musicConductor.setPerformanceListener((event) => {
+      if (event.sourcePrime) {
+        pulseTimesRef.current.set(event.sourcePrime, performance.now());
+      }
+    });
+
+    return () => musicConductor.setPerformanceListener(null);
+  }, [musicConductor]);
+
+  useEffect(() => {
+    musicConductor.reset(settings.seed);
     currentIndexRef.current = settings.mode === "Still" || settings.mode === "Sweep" ? points.length - 1 : 0;
     pulseTimesRef.current.clear();
     sweepTriggeredRef.current.clear();
     completionTimeRef.current = null;
-    lastCompletionToneRef.current = 0;
     lastSweepReadRef.current = 0;
+    sweepAngleRef.current = 0;
+    sweepIntroducedRef.current = false;
+    advanceRemainderRef.current = 0;
+    bloomRegionStartRef.current = 1;
+    bloomMusicRegionRef.current = [];
+    sweepMusicRegionRef.current = [];
+    codaPhraseCycleRef.current = -1;
     lastReportedNumberRef.current = 1;
     onCurrentNumberChange(1);
-  }, [points, resetToken, settings.mode, onCurrentNumberChange]);
+  }, [musicConductor, points, resetToken, settings.mode, settings.seed, onCurrentNumberChange]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -224,33 +250,47 @@ export function PrimeBloomCanvas({
 
     let animationFrame = 0;
     let lastTime = performance.now();
-    let soundAccumulator = 0;
     const reducedMotion = getReducedMotionPreference();
 
     const draw = (time: number) => {
       const activeSettings = settingsRef.current;
       const metrics = fitMetrics(canvas, maxCoordinate);
-      const delta = Math.min(66, time - lastTime);
+      const delta = Math.min(100, Math.max(0, time - lastTime));
       lastTime = time;
 
       if (activeSettings.playing) {
         if (activeSettings.mode === "Bloom") {
           const motionFactor = reducedMotion ? 0.35 : 1;
-          const advance = Math.max(
-            1,
-            Math.round(activeSettings.numbersPerFrame * activeSettings.tempo * motionFactor),
-          );
-          const previousIndex = currentIndexRef.current;
-          currentIndexRef.current = Math.min(points.length - 1, currentIndexRef.current + advance);
+          const numbersPerSecond = activeSettings.numbersPerFrame * 60 * activeSettings.tempo * motionFactor;
+          advanceRemainderRef.current += (numbersPerSecond * delta) / 1000;
+          const advance = Math.floor(advanceRemainderRef.current);
+          advanceRemainderRef.current -= advance;
 
-          for (let index = previousIndex + 1; index <= currentIndexRef.current; index += 1) {
-            const point = points[index];
-            if (!point?.isPrime) continue;
+          if (advance > 0) {
+            const previousIndex = currentIndexRef.current;
+            currentIndexRef.current = Math.min(points.length - 1, currentIndexRef.current + advance);
 
-            pulseTimesRef.current.set(point.n, time);
-            soundAccumulator += 1;
-            if (activeSettings.soundEnabled && soundAccumulator % 2 === 0) {
-              audioEngine.playPrimeTone(point, activeSettings.scaleName, activeSettings.visualIntensity);
+            for (let index = previousIndex + 1; index <= currentIndexRef.current; index += 1) {
+              const point = points[index];
+              if (!point?.isPrime) continue;
+
+              bloomMusicRegionRef.current.push(point);
+
+              if (point.n - bloomRegionStartRef.current >= BLOOM_REGION_SPAN) {
+                if (activeSettings.soundEnabled && bloomMusicRegionRef.current.length >= 3) {
+                  musicConductor.submitRegion({
+                    points: bloomMusicRegionRef.current,
+                    context: {
+                      mode: "Bloom",
+                      scaleName: activeSettings.scaleName,
+                      progress: point.n / activeSettings.maxN,
+                      visualIntensity: activeSettings.visualIntensity,
+                    },
+                  });
+                }
+                bloomMusicRegionRef.current = [];
+                bloomRegionStartRef.current = point.n;
+              }
             }
           }
         } else {
@@ -276,16 +316,24 @@ export function PrimeBloomCanvas({
         isComplete &&
         activeSettings.mode === "Bloom" &&
         activeSettings.playing &&
-        activeSettings.soundEnabled &&
-        time - lastCompletionToneRef.current > 1100 / Math.max(0.35, activeSettings.tempo)
+        activeSettings.soundEnabled
       ) {
-        const seedOffset = seededHash(Math.floor(completionAge / 1100), activeSettings.seed);
-        const primeIndex = Math.floor(seedOffset * primes.length) % primes.length;
-        const point = primes[primeIndex];
-        if (point) {
-          pulseTimesRef.current.set(point.n, time);
-          audioEngine.playPrimeTone(point, activeSettings.scaleName, activeSettings.visualIntensity);
-          lastCompletionToneRef.current = time;
+        const codaCycle = Math.floor(completionAge / formDurationMs(activeSettings.tempo));
+        if (codaCycle > codaPhraseCycleRef.current) {
+          const stride = 5 + (codaCycle % 5);
+          const offset = Math.floor(seededHash(codaCycle * 37, activeSettings.seed) * stride);
+          const codaRegion = primes.filter((_, index) => (index + offset) % stride === 0);
+          musicConductor.submitRegion({
+            points: codaRegion,
+            context: {
+              mode: "Bloom",
+              scaleName: activeSettings.scaleName,
+              progress: 1,
+              visualIntensity: activeSettings.visualIntensity,
+            },
+          });
+
+          codaPhraseCycleRef.current = codaCycle;
         }
       }
 
@@ -293,8 +341,13 @@ export function PrimeBloomCanvas({
       const visiblePrimes = activeSettings.mode === "Bloom" ? visiblePoints.filter((point) => point.isPrime) : primes;
       const breathe = 0.82 + Math.sin(time * 0.0008) * 0.18;
       const eventNumerals: EventNumeral[] = [];
-      const sweepAngle =
-        activeSettings.mode === "Sweep" ? (time * 0.00012 * activeSettings.tempo) % (Math.PI * 2) : null;
+      if (activeSettings.mode === "Sweep" && activeSettings.playing) {
+        sweepAngleRef.current =
+          (sweepAngleRef.current +
+            (delta / formDurationMs(activeSettings.tempo)) * Math.PI * 2) %
+          (Math.PI * 2);
+      }
+      const sweepAngle = activeSettings.mode === "Sweep" ? sweepAngleRef.current : null;
 
       ctx.save();
       ctx.globalCompositeOperation = "lighter";
@@ -361,7 +414,22 @@ export function PrimeBloomCanvas({
       if (sweepAngle !== null) {
         const wrapped = sweepAngle < lastSweepAngleRef.current;
         lastSweepAngleRef.current = sweepAngle;
-        if (wrapped) sweepTriggeredRef.current.clear();
+        if (wrapped) {
+          if (activeSettings.soundEnabled && sweepMusicRegionRef.current.length >= 8) {
+            musicConductor.submitRegion({
+              points: sweepMusicRegionRef.current,
+              context: {
+                mode: "Sweep",
+                scaleName: activeSettings.scaleName,
+                progress: 1,
+                visualIntensity: activeSettings.visualIntensity,
+              },
+            });
+          }
+          sweepMusicRegionRef.current = [];
+          sweepTriggeredRef.current.clear();
+          sweepIntroducedRef.current = true;
+        }
 
         if (
           activeSettings.playing &&
@@ -379,17 +447,33 @@ export function PrimeBloomCanvas({
           for (let index = 0; index < candidates.length && triggeredThisRead < 5; index += step) {
             const point = candidates[index];
             if (point) {
-              pulseTimesRef.current.set(point.n, time);
               sweepTriggeredRef.current.add(point.n);
+              sweepMusicRegionRef.current.push(point);
               triggeredThisRead += 1;
-              if (activeSettings.soundEnabled) {
-                audioEngine.playPrimeTone(point, activeSettings.scaleName, activeSettings.visualIntensity);
-              }
             }
           }
 
           if (triggeredThisRead > 0) {
             lastSweepReadRef.current = time;
+          }
+
+          if (
+            !sweepIntroducedRef.current &&
+            sweepMusicRegionRef.current.length >= 12
+          ) {
+            if (activeSettings.soundEnabled) {
+              musicConductor.submitRegion({
+                points: sweepMusicRegionRef.current,
+                context: {
+                  mode: "Sweep",
+                  scaleName: activeSettings.scaleName,
+                  progress: 1,
+                  visualIntensity: activeSettings.visualIntensity,
+                },
+              });
+            }
+            sweepMusicRegionRef.current = [];
+            sweepIntroducedRef.current = true;
           }
         }
       }
@@ -407,7 +491,7 @@ export function PrimeBloomCanvas({
 
     animationFrame = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(animationFrame);
-  }, [audioEngine, maxCoordinate, onCurrentNumberChange, points, primes]);
+  }, [maxCoordinate, musicConductor, onCurrentNumberChange, points, primes]);
 
   return <canvas ref={canvasRef} className="prime-canvas" aria-label="Prime numbers blooming on a polar spiral" />;
 }

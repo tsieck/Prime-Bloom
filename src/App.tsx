@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { AudioEngine } from "./audio/AudioEngine";
 import { Controls } from "./components/Controls";
 import { PrimeBloomCanvas } from "./components/PrimeBloomCanvas";
+import { PrimeMusicConductor } from "./music/PrimeMusicConductor";
 import { PrimeBloomSettings } from "./types";
 
 const initialSettings: PrimeBloomSettings = {
@@ -34,6 +35,10 @@ function App() {
   const [currentNumber, setCurrentNumber] = useState(1);
   const [resetToken, setResetToken] = useState(0);
   const audioEngine = useMemo(() => new AudioEngine(), []);
+  const musicConductor = useMemo(
+    () => new PrimeMusicConductor(audioEngine, initialSettings.seed),
+    [audioEngine],
+  );
 
   const updateSettings = useCallback((patch: Partial<PrimeBloomSettings>) => {
     setSettings((current) => ({ ...current, ...patch }));
@@ -41,26 +46,27 @@ function App() {
 
   const begin = useCallback(async () => {
     await audioEngine.initialize();
-    audioEngine.setSeed(settings.seed);
-    audioEngine.setMuted(!initialSettings.soundEnabled);
-    if (initialSettings.droneEnabled) audioEngine.startDrone();
+    musicConductor.reset(settings.seed);
+    musicConductor.setTempo(settings.tempo);
+    musicConductor.setPlaying(settings.playing);
+    audioEngine.setMuted(!settings.soundEnabled);
+    if (settings.droneEnabled) audioEngine.startDrone();
     setHasBegun(true);
-  }, [audioEngine, settings.seed]);
+  }, [audioEngine, musicConductor, settings]);
 
   const reset = useCallback(() => {
-    audioEngine.resetComposition();
+    musicConductor.reset(settings.seed);
     setResetToken((value) => value + 1);
     setCurrentNumber(1);
-  }, [audioEngine]);
+  }, [musicConductor, settings.seed]);
 
   const newSeed = useCallback(() => {
     const seed = createSessionSeed();
-    audioEngine.setSeed(seed);
-    audioEngine.resetComposition();
+    musicConductor.reset(seed);
     setSettings((current) => ({ ...current, seed }));
     setResetToken((value) => value + 1);
     setCurrentNumber(1);
-  }, [audioEngine]);
+  }, [musicConductor]);
 
   useEffect(() => {
     if (!hasBegun) return;
@@ -68,8 +74,14 @@ function App() {
   }, [audioEngine, hasBegun, settings.soundEnabled]);
 
   useEffect(() => {
-    audioEngine.setSeed(settings.seed);
-  }, [audioEngine, settings.seed]);
+    if (!hasBegun) return;
+    musicConductor.setTempo(settings.tempo);
+  }, [hasBegun, musicConductor, settings.tempo]);
+
+  useEffect(() => {
+    if (!hasBegun) return;
+    musicConductor.setPlaying(settings.playing);
+  }, [hasBegun, musicConductor, settings.playing]);
 
   useEffect(() => {
     if (!hasBegun) return;
@@ -80,12 +92,14 @@ function App() {
     }
   }, [audioEngine, hasBegun, settings.droneEnabled, settings.soundEnabled]);
 
+  useEffect(() => () => audioEngine.dispose(), [audioEngine]);
+
   return (
     <main className="app-shell">
       {hasBegun && (
         <PrimeBloomCanvas
           settings={settings}
-          audioEngine={audioEngine}
+          musicConductor={musicConductor}
           resetToken={resetToken}
           onCurrentNumberChange={setCurrentNumber}
         />

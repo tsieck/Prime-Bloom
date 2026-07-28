@@ -15,9 +15,13 @@ Then open the local Vite URL printed in the terminal.
 
 The spiral places `1` at the center, then maps each integer outward using a radius and angle based on `sqrt(n)`. Prime numbers form curved families along the coil; Prime Bloom renders those primes as quiet warm points instead of treating the sequence like a chart.
 
-Sound is generated directly with the Web Audio API. Prime events are collected into a slow harmonic scheduler instead of immediately becoming isolated notes. The scheduler quantizes events to a sparse pulse, weights them toward stable chord tones, rotates through related roots, and lets denser prime moments bloom into small Dorian-centered voicings. Notes use gentle envelopes, low gain, and a simple delay feedback path for space. A subtle drone can be enabled or muted from the controls.
+Sound is generated directly with the Web Audio API. Prime events are first gathered into regions, then analyzed as shapes: their angular contour, radial span, density, clusters, asymmetry, and prime-gap pattern become a compact musical fingerprint. A seeded composition engine turns the first fingerprint into a persistent motif and curated rhythmic identity.
 
-Each visit starts with a fresh session seed. The seed biases harmonic choices, motif memory, and the completed-spire visual drift, so different visits become different performances. Reset replays the current seed; New Seed starts another take.
+Each performance follows a fixed eight-bar form: **A → A′ → B → return**. The A′ section changes one note and one timing detail, B transforms the motif, and the return restores it over a tonic pedal. Later prime regions influence chord inversions, register, orchestration, stereo width, and accents without replacing the piece's central identity. Notes use voice-leading, gentle envelopes, low gain, compression, and a delay feedback path for space.
+
+Bloom places the latest prime region into the next bar-aligned cycle. Sweep takes exactly one musical form to cross the field; each completed revolution supplies the following phrase. Light pulses and event numerals are emitted by the audio transport when notes are actually performed, keeping sound and canvas synchronized.
+
+Each visit starts with a fresh session seed. The same seed and prime regions produce the same score and completed-spiral drift, so **Reset** replays the current take while **New Seed** creates another interpretation.
 
 When Bloom reaches the max number, the completed spiral slowly loosens into seeded fragments and faint orbiting traces. The finished field also keeps sampling quiet prime constellations, so it can remain running as a meditative ambient state.
 
