@@ -1,65 +1,57 @@
-import { ScaleName, SpiralPoint } from "../types";
+import { BEATS_PER_BAR, secondsPerBeat } from "../music/transport";
+import {
+  ComposedNote,
+  ComposedPhrase,
+  PerformanceListener,
+  VoiceRole,
+} from "../music/types";
 
-const SCALES: Record<ScaleName, number[]> = {
-  "Minor Pentatonic": [0, 3, 5, 7, 10],
-  Dorian: [0, 2, 3, 5, 7, 9, 10],
-  "Major Pentatonic": [0, 2, 4, 7, 9],
-};
+const SCHEDULER_LOOKAHEAD = 0.7;
 
-const BASE_FREQUENCY = 130.81; // C3
-const AMBIENT_BPM = 46;
-const SLOT_SECONDS = 60 / AMBIENT_BPM;
-const SCHEDULER_LOOKAHEAD = 0.55;
-const ROOT_CYCLES: Record<ScaleName, number[]> = {
-  "Minor Pentatonic": [0, 5, 10, 3],
-  Dorian: [2, 7, 0, 10],
-  "Major Pentatonic": [0, 7, 5, 2],
-};
-
-interface PrimeToneEvent {
-  point: SpiralPoint;
-  scaleName: ScaleName;
-  visualIntensity: number;
+interface DroneVoice {
+  oscillator: OscillatorNode;
+  interval: number;
 }
 
-interface VoicedTone {
-  frequency: number;
-  gain: number;
-  duration: number;
-  pan: number;
-  brightness: number;
-  detune: number;
-  overtone: number;
+function midiToFrequency(midi: number): number {
+  return 440 * Math.pow(2, (midi - 69) / 12);
 }
 
-function midiOffsetToFrequency(offset: number): number {
-  return BASE_FREQUENCY * Math.pow(2, offset / 12);
-}
-
-function softClamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
-
-function normalizedHash(value: number, seed: number): number {
-  const hashed = Math.sin((value + seed * 0.000001) * 12.9898) * 43758.5453;
-  return hashed - Math.floor(hashed);
+function roleEnvelope(role: VoiceRole) {
+  switch (role) {
+    case "bass":
+      return { attack: 0.14, gain: 0.032, overtone: 0.08, delaySend: 0.08 };
+    case "pad":
+      return { attack: 0.46, gain: 0.021, overtone: 0.1, delaySend: 0.18 };
+    case "spark":
+      return { attack: 0.018, gain: 0.014, overtone: 0.28, delaySend: 0.36 };
+    case "melody":
+    default:
+      return { attack: 0.045, gain: 0.022, overtone: 0.18, delaySend: 0.24 };
+  }
 }
 
 export class AudioEngine {
   private context: AudioContext | null = null;
   private master: GainNode | null = null;
+  private compressor: DynamicsCompressorNode | null = null;
   private delay: DelayNode | null = null;
   private feedback: GainNode | null = null;
   private wet: GainNode | null = null;
-  private droneNodes: OscillatorNode[] = [];
-  private droneGain: GainNode | null = null;
-  private eventQueue: PrimeToneEvent[] = [];
   private schedulerId: number | null = null;
-  private nextSlotTime = 0;
-  private slotIndex = 0;
-  private motifOffsets: number[] = [0, 7, 14, 9];
-  private seed = 1;
+  private nextPhraseTime = 0;
+  private transportEpoch = 0;
+  private pendingPhrase: ComposedPhrase | null = null;
+  private lastPhrase: ComposedPhrase | null = null;
+  private activeVoiceGains = new Set<GainNode>();
+  private performanceTimers = new Set<number>();
+  private performanceListener: PerformanceListener | null = null;
+  private droneVoices: DroneVoice[] = [];
+  private droneGain: GainNode | null = null;
+  private droneRootMidi = 50;
+  private tempoControl = 0.8;
   private muted = false;
+  private playing = true;
 
   async initialize(): Promise<void> {
     if (!this.context) {
@@ -67,22 +59,34 @@ export class AudioEngine {
       this.context = new AudioContextClass();
 
       this.master = this.context.createGain();
-      this.master.gain.value = 0.55;
-      this.master.connect(this.context.destination);
+      this.master.gain.value = 0.58;
+
+      this.compressor = this.context.createDynamicsCompressor();
+      this.compressor.threshold.value = -18;
+      this.compressor.knee.value = 12;
+      this.compressor.ratio.value = 3;
+      this.compressor.attack.value = 0.02;
+      this.compressor.release.value = 0.45;
+
+      this.master.connect(this.compressor);
+      this.compressor.connect(this.context.destination);
 
       this.delay = this.context.createDelay(8);
-      this.delay.delayTime.value = 0.72;
+      this.delay.delayTime.value = 0.78;
 
       this.feedback = this.context.createGain();
-      this.feedback.gain.value = 0.34;
+      this.feedback.gain.value = 0.31;
 
       this.wet = this.context.createGain();
-      this.wet.gain.value = 0.23;
+      this.wet.gain.value = 0.22;
 
       this.delay.connect(this.feedback);
       this.feedback.connect(this.delay);
       this.delay.connect(this.wet);
       this.wet.connect(this.master);
+
+      this.transportEpoch = this.context.currentTime + 0.18;
+      this.nextPhraseTime = this.transportEpoch;
     }
 
     if (this.context.state === "suspended") {
@@ -92,223 +96,90 @@ export class AudioEngine {
     this.startScheduler();
   }
 
-  setMuted(muted: boolean): void {
-    this.muted = muted;
-    if (muted) {
-      this.eventQueue = [];
+  setPerformanceListener(listener: PerformanceListener | null): void {
+    this.performanceListener = listener;
+  }
+
+  setTempo(tempoControl: number): void {
+    this.tempoControl = tempoControl;
+  }
+
+  setPlaying(playing: boolean): void {
+    this.playing = playing;
+    if (!this.context) return;
+
+    const now = this.context.currentTime;
+    if (!playing) {
+      this.clearPerformanceTimers();
+      this.fadeActiveVoices(now);
+      return;
     }
 
+    this.nextPhraseTime = this.alignToNextBar(now + 0.12);
+  }
+
+  setMuted(muted: boolean): void {
+    this.muted = muted;
     if (!this.master || !this.context) return;
 
     const now = this.context.currentTime;
-    if (!muted) {
-      this.nextSlotTime = now + 0.12;
+    if (muted) {
+      this.clearPerformanceTimers();
+      this.fadeActiveVoices(now);
+    } else {
+      this.nextPhraseTime = this.alignToNextBar(now + 0.12);
     }
 
     this.master.gain.cancelScheduledValues(now);
-    this.master.gain.setTargetAtTime(muted ? 0.0001 : 0.55, now, 0.08);
+    this.master.gain.setTargetAtTime(muted ? 0.0001 : 0.58, now, 0.08);
+  }
+
+  enqueuePhrase(phrase: ComposedPhrase): void {
+    this.pendingPhrase = phrase;
+    if (!this.context || this.muted || !this.playing) return;
+
+    if (!this.lastPhrase && this.nextPhraseTime < this.context.currentTime + 0.05) {
+      this.nextPhraseTime = this.alignToNextBar(this.context.currentTime + 0.12);
+    }
   }
 
   resetComposition(): void {
-    this.eventQueue = [];
-    this.slotIndex = 0;
-    this.motifOffsets = [0, 7, 14, 9];
-    if (this.context) {
-      this.nextSlotTime = this.context.currentTime + 0.16;
-    }
-  }
+    this.pendingPhrase = null;
+    this.lastPhrase = null;
+    this.clearPerformanceTimers();
+    if (!this.context) return;
 
-  setSeed(seed: number): void {
-    this.seed = seed || 1;
-  }
-
-  playPrimeTone(point: SpiralPoint, scaleName: ScaleName, visualIntensity = 0.75): void {
-    if (!this.context || !this.master || this.muted || !point.isPrime) return;
-
-    this.eventQueue.push({ point, scaleName, visualIntensity });
-    if (this.eventQueue.length > 96) {
-      this.eventQueue.splice(0, this.eventQueue.length - 96);
-    }
-  }
-
-  private startScheduler(): void {
-    if (!this.context || this.schedulerId !== null) return;
-
-    this.nextSlotTime = this.context.currentTime + 0.16;
-    this.schedulerId = window.setInterval(() => this.scheduleMusicalSlots(), 100);
-  }
-
-  private scheduleMusicalSlots(): void {
-    if (!this.context || !this.master || this.muted) return;
-
-    while (this.nextSlotTime < this.context.currentTime + SCHEDULER_LOOKAHEAD) {
-      this.scheduleSlot(this.nextSlotTime, this.slotIndex);
-      this.nextSlotTime += SLOT_SECONDS;
-      this.slotIndex += 1;
-    }
-  }
-
-  private scheduleSlot(startTime: number, slotIndex: number): void {
-    if (this.eventQueue.length === 0) return;
-
-    const rhythmStep = slotIndex % 8;
-    const isAnchorBeat = rhythmStep === 0;
-    const isColorBeat = rhythmStep === 3 || rhythmStep === 5;
-    const shouldPlay =
-      isAnchorBeat || isColorBeat || (rhythmStep === 6 && normalizedHash(slotIndex, this.seed) > 0.74);
-
-    if (!shouldPlay) return;
-
-    const batchSize = isAnchorBeat ? 5 : 3;
-    const events = this.eventQueue.splice(0, Math.min(batchSize, this.eventQueue.length));
-    if (events.length === 0) return;
-
-    const anchor = events[events.length - 1];
-    const tones = this.createVoicing(anchor, events, slotIndex, isAnchorBeat);
-    tones.forEach((tone, index) => {
-      this.scheduleTone(tone, startTime + index * 0.055);
-    });
-  }
-
-  private createVoicing(
-    anchor: PrimeToneEvent,
-    events: PrimeToneEvent[],
-    slotIndex: number,
-    isAnchorBeat: boolean,
-  ): VoicedTone[] {
-    const scale = SCALES[anchor.scaleName];
-    const rootCycle = ROOT_CYCLES[anchor.scaleName];
-    const rootOffset = rootCycle[Math.floor(slotIndex / 16) % rootCycle.length];
-    const distance = Math.hypot(anchor.point.x, anchor.point.y);
-    const angle = Math.atan2(anchor.point.y, anchor.point.x);
-    const panBase = softClamp(angle / Math.PI, -0.82, 0.82);
-    const intensity = softClamp(anchor.visualIntensity, 0.35, 1);
-    const hash = normalizedHash(anchor.point.n + slotIndex * 17, this.seed);
-    const density = events.length;
-    const octaveLift = hash > 0.76 ? 12 : 0;
-    const weightedDegrees = isAnchorBeat
-      ? [0, 4, 2, 5, 1, 6]
-      : [4, 1, 5, 2, 6, 3, 0];
-    const colorDegree = weightedDegrees[Math.floor(hash * weightedDegrees.length) % weightedDegrees.length];
-    const colorOffset = scale[colorDegree % scale.length] + Math.floor(colorDegree / scale.length) * 12;
-
-    if (isAnchorBeat && density >= 4) {
-      this.motifOffsets = [0, colorOffset, scale[4 % scale.length] + 12, scale[1 % scale.length] + octaveLift];
-    } else if (!isAnchorBeat && hash > 0.58) {
-      this.motifOffsets = [colorOffset, ...this.motifOffsets.slice(0, 3)];
-    }
-
-    const bassFrequency = midiOffsetToFrequency(rootOffset - 12);
-    const coreOffsets = isAnchorBeat
-      ? [0, scale[2 % scale.length], scale[4 % scale.length] + 12]
-      : [colorOffset, this.motifOffsets[slotIndex % this.motifOffsets.length] ?? colorOffset];
-
-    const tones: VoicedTone[] = [];
-
-    if (isAnchorBeat && normalizedHash(anchor.point.n, this.seed) > 0.28) {
-      tones.push({
-        frequency: bassFrequency,
-        gain: 0.018 + intensity * 0.006,
-        duration: softClamp(4.6 + distance * 0.018, 4.6, 7.2),
-        pan: panBase * 0.25,
-        brightness: 620,
-        detune: -2 + hash * 4,
-        overtone: 0.08,
-      });
-    }
-
-    coreOffsets.slice(0, isAnchorBeat ? 3 : 2).forEach((offset, index) => {
-      const register = isAnchorBeat ? 0 : 12;
-      const frequency = midiOffsetToFrequency(rootOffset + offset + register);
-      tones.push({
-        frequency,
-        gain: softClamp(0.014 + intensity * 0.012 - index * 0.002, 0.01, 0.032),
-        duration: softClamp(2.8 + distance * 0.018 + index * 0.5, 2.8, 5.8),
-        pan: softClamp(panBase + (index - 1) * 0.16, -0.9, 0.9),
-        brightness: softClamp(840 + distance * 7 + index * 190, 840, 2300),
-        detune: ((anchor.point.n + index * 7) % 19 - 9) * 0.9,
-        overtone: isAnchorBeat ? 0.13 : 0.19,
-      });
-    });
-
-    return tones;
-  }
-
-  private scheduleTone(tone: VoicedTone, startTime: number): void {
-    if (!this.context || !this.master) return;
-
-    const ctx = this.context;
-    const carrier = ctx.createOscillator();
-    const overtone = ctx.createOscillator();
-    const toneGain = ctx.createGain();
-    const overtoneGain = ctx.createGain();
-    const filter = ctx.createBiquadFilter();
-    const pan = ctx.createStereoPanner();
-
-    carrier.type = "sine";
-    carrier.frequency.value = tone.frequency;
-    carrier.detune.value = tone.detune;
-
-    overtone.type = "triangle";
-    overtone.frequency.value = tone.frequency * 2.01;
-    overtone.detune.value = -tone.detune * 0.5;
-
-    filter.type = "lowpass";
-    filter.frequency.value = tone.brightness;
-    filter.Q.value = 0.45;
-
-    toneGain.gain.setValueAtTime(0.0001, startTime);
-    toneGain.gain.exponentialRampToValueAtTime(tone.gain, startTime + 0.045);
-    toneGain.gain.exponentialRampToValueAtTime(0.0001, startTime + tone.duration);
-
-    overtoneGain.gain.value = tone.overtone;
-    pan.pan.value = tone.pan;
-
-    carrier.connect(toneGain);
-    overtone.connect(overtoneGain);
-    overtoneGain.connect(toneGain);
-    toneGain.connect(filter);
-    filter.connect(pan);
-    pan.connect(this.master);
-
-    if (this.delay) {
-      pan.connect(this.delay);
-    }
-
-    carrier.start(startTime);
-    overtone.start(startTime);
-    carrier.stop(startTime + tone.duration + 0.08);
-    overtone.stop(startTime + tone.duration + 0.08);
+    const now = this.context.currentTime;
+    this.transportEpoch = now + 0.16;
+    this.nextPhraseTime = this.transportEpoch;
+    this.fadeActiveVoices(now);
   }
 
   startDrone(): void {
     if (!this.context || !this.master || this.droneGain) return;
 
-    const ctx = this.context;
-    const now = ctx.currentTime;
-    const droneGain = ctx.createGain();
-    droneGain.gain.setValueAtTime(0.0001, now);
-    droneGain.gain.exponentialRampToValueAtTime(0.026, now + 2.5);
+    const now = this.context.currentTime;
+    this.droneGain = this.context.createGain();
+    this.droneGain.gain.setValueAtTime(0.0001, now);
+    this.droneGain.gain.exponentialRampToValueAtTime(0.018, now + 3.2);
 
-    const frequencies = [65.41, 98.0, 130.81];
-    this.droneNodes = frequencies.map((frequency, index) => {
-      const oscillator = ctx.createOscillator();
+    const filter = this.context.createBiquadFilter();
+    filter.type = "lowpass";
+    filter.frequency.value = 380;
+    filter.Q.value = 0.25;
+
+    this.droneVoices = [-12, -5, 0].map((interval, index) => {
+      const oscillator = this.context!.createOscillator();
       oscillator.type = index === 1 ? "triangle" : "sine";
-      oscillator.frequency.value = frequency;
-      oscillator.detune.value = index === 2 ? 2.5 : -1.5;
-      oscillator.connect(droneGain);
+      oscillator.frequency.value = midiToFrequency(this.droneRootMidi + interval);
+      oscillator.detune.value = index === 2 ? 2.2 : -1.2;
+      oscillator.connect(this.droneGain!);
       oscillator.start(now);
-      return oscillator;
+      return { oscillator, interval };
     });
 
-    const filter = ctx.createBiquadFilter();
-    filter.type = "lowpass";
-    filter.frequency.value = 420;
-    filter.Q.value = 0.3;
-
-    droneGain.connect(filter);
+    this.droneGain.connect(filter);
     filter.connect(this.master);
-    this.droneGain = droneGain;
   }
 
   stopDrone(): void {
@@ -316,14 +187,161 @@ export class AudioEngine {
 
     const now = this.context.currentTime;
     this.droneGain.gain.cancelScheduledValues(now);
-    this.droneGain.gain.setTargetAtTime(0.0001, now, 0.6);
-
-    this.droneNodes.forEach((node) => {
-      node.stop(now + 1.5);
-    });
-
-    this.droneNodes = [];
+    this.droneGain.gain.setTargetAtTime(0.0001, now, 0.7);
+    this.droneVoices.forEach(({ oscillator }) => oscillator.stop(now + 1.8));
+    this.droneVoices = [];
     this.droneGain = null;
+  }
+
+  dispose(): void {
+    if (this.schedulerId !== null) {
+      window.clearInterval(this.schedulerId);
+      this.schedulerId = null;
+    }
+    this.clearPerformanceTimers();
+    this.performanceListener = null;
+    this.stopDrone();
+    void this.context?.close();
+    this.context = null;
+  }
+
+  private startScheduler(): void {
+    if (!this.context || this.schedulerId !== null) return;
+    this.schedulerId = window.setInterval(() => this.schedulePhrases(), 90);
+  }
+
+  private schedulePhrases(): void {
+    if (!this.context || !this.master || this.muted || !this.playing) return;
+
+    const phrase = this.pendingPhrase ?? this.lastPhrase;
+    if (!phrase) return;
+
+    const now = this.context.currentTime;
+    if (this.nextPhraseTime < now + 0.05) {
+      this.nextPhraseTime = this.alignToNextBar(now + 0.12);
+    }
+
+    if (this.nextPhraseTime >= now + SCHEDULER_LOOKAHEAD) return;
+
+    const beatSeconds = secondsPerBeat(this.tempoControl);
+    this.schedulePhrase(phrase, this.nextPhraseTime, beatSeconds);
+    this.lastPhrase = phrase;
+    if (this.pendingPhrase === phrase) this.pendingPhrase = null;
+    this.nextPhraseTime += phrase.lengthBeats * beatSeconds;
+  }
+
+  private schedulePhrase(phrase: ComposedPhrase, startTime: number, beatSeconds: number): void {
+    this.retuneDrone(phrase.rootMidi, startTime);
+    phrase.notes.forEach((note) => {
+      const noteStart = startTime + note.beat * beatSeconds;
+      this.scheduleNote(note, noteStart, beatSeconds);
+      this.schedulePerformanceEvent(phrase, note, noteStart);
+    });
+  }
+
+  private scheduleNote(note: ComposedNote, startTime: number, beatSeconds: number): void {
+    if (!this.context || !this.master) return;
+
+    const ctx = this.context;
+    const envelope = roleEnvelope(note.role);
+    const duration = Math.max(0.3, note.durationBeats * beatSeconds);
+    const attack = Math.min(envelope.attack, duration * 0.35);
+    const carrier = ctx.createOscillator();
+    const overtone = ctx.createOscillator();
+    const voiceGain = ctx.createGain();
+    const overtoneGain = ctx.createGain();
+    const filter = ctx.createBiquadFilter();
+    const pan = ctx.createStereoPanner();
+    const delaySend = ctx.createGain();
+    const peakGain = envelope.gain * note.velocity;
+
+    carrier.type = note.role === "pad" ? "triangle" : "sine";
+    carrier.frequency.value = midiToFrequency(note.midi);
+
+    overtone.type = note.role === "spark" ? "sine" : "triangle";
+    overtone.frequency.value = midiToFrequency(note.midi) * (note.role === "spark" ? 3.01 : 2.005);
+    overtone.detune.value = ((note.midi % 7) - 3) * 0.7;
+
+    filter.type = "lowpass";
+    filter.frequency.value = note.brightness;
+    filter.Q.value = note.role === "spark" ? 0.8 : 0.38;
+
+    voiceGain.gain.setValueAtTime(0.0001, startTime);
+    voiceGain.gain.exponentialRampToValueAtTime(Math.max(0.0002, peakGain), startTime + attack);
+    voiceGain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+
+    overtoneGain.gain.value = envelope.overtone;
+    pan.pan.value = note.pan;
+    delaySend.gain.value = envelope.delaySend;
+
+    carrier.connect(voiceGain);
+    overtone.connect(overtoneGain);
+    overtoneGain.connect(voiceGain);
+    voiceGain.connect(filter);
+    filter.connect(pan);
+    pan.connect(this.master);
+
+    if (this.delay) {
+      pan.connect(delaySend);
+      delaySend.connect(this.delay);
+    }
+
+    this.activeVoiceGains.add(voiceGain);
+    carrier.onended = () => this.activeVoiceGains.delete(voiceGain);
+    carrier.start(startTime);
+    overtone.start(startTime);
+    carrier.stop(startTime + duration + 0.08);
+    overtone.stop(startTime + duration + 0.08);
+  }
+
+  private schedulePerformanceEvent(
+    phrase: ComposedPhrase,
+    note: ComposedNote,
+    startTime: number,
+  ): void {
+    if (!this.context || !this.performanceListener) return;
+
+    const delayMs = Math.max(0, (startTime - this.context.currentTime) * 1000);
+    const timerId = window.setTimeout(() => {
+      this.performanceTimers.delete(timerId);
+      if (this.muted || !this.playing) return;
+      this.performanceListener?.({
+        phraseId: phrase.id,
+        formSection: note.formSection,
+        role: note.role,
+        sourcePrime: note.sourcePrime,
+      });
+    }, delayMs);
+
+    this.performanceTimers.add(timerId);
+  }
+
+  private alignToNextBar(afterTime: number): number {
+    const barSeconds = BEATS_PER_BAR * secondsPerBeat(this.tempoControl);
+    if (this.transportEpoch <= 0 || afterTime <= this.transportEpoch) return this.transportEpoch;
+
+    const barsSinceEpoch = Math.ceil((afterTime - this.transportEpoch) / barSeconds);
+    return this.transportEpoch + barsSinceEpoch * barSeconds;
+  }
+
+  private fadeActiveVoices(now: number): void {
+    this.activeVoiceGains.forEach((gain) => {
+      gain.gain.cancelScheduledValues(now);
+      gain.gain.setTargetAtTime(0.0001, now, 0.08);
+    });
+  }
+
+  private clearPerformanceTimers(): void {
+    this.performanceTimers.forEach((timerId) => window.clearTimeout(timerId));
+    this.performanceTimers.clear();
+  }
+
+  private retuneDrone(rootMidi: number, atTime: number): void {
+    this.droneRootMidi = rootMidi;
+    this.droneVoices.forEach(({ oscillator, interval }) => {
+      oscillator.frequency.cancelScheduledValues(atTime);
+      oscillator.frequency.setTargetAtTime(midiToFrequency(rootMidi + interval), atTime, 1.8);
+    });
   }
 }
 
